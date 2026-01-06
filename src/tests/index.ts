@@ -49,6 +49,8 @@ export async function mockNutzap(
 
     const nutzap = new NDKNutzap(ndkInstance);
     nutzap.mint = mint;
+    // NIP-61 validity requires exactly one `p` and one `u` tag.
+    nutzap.recipientPubkey = recipientPubkey;
     nutzap.proofs = [mockProof(mint, amount, recipientPubkey)];
     nutzap.content = content;
     await nutzap.sign(senderPk);

@@ -69,7 +69,10 @@ export async function withProofReserve<T>(
     try {
         cbResult = await cb(proofs.send, availableMintProofs);
 
-        if (!cbResult) return null;
+        if (!cbResult) {
+            wallet.state.unreserveProofs(proofs.send, amountWithFees, "available");
+            return null;
+        }
 
         proofsChange = {
             mint,

@@ -1,5 +1,4 @@
 import NDK, {
-    cashuPubkeyToNostrPubkey,
     NDKCashuMintList,
     NDKEvent,
     type NDKEventId,
@@ -12,7 +11,6 @@ import NDK, {
     NDKSubscriptionCacheUsage,
     NDKSubscriptionOptions,
     NDKUser,
-    proofP2pk,
 } from "@nostr-dev-kit/ndk";
 import { EventEmitter } from "tseep";
 import { NDKCashuWallet, NDKCashuWalletBackup } from "../wallets/cashu/wallet/index.js";
@@ -204,7 +202,10 @@ export class NDKNutzapMonitor
         // check for nutzaps that were missing the pubkey we just added
         const inMssingPrivKeyState = (state: NDKNutzapState) =>
             state.status === NdkNutzapStatus.MISSING_PRIVKEY;
-        const ensureIsCashuPubkey = (state: NDKNutzapState) => state.nutzap?.p2pk === pubkey;
+        const ensureIsCashuPubkey = (state: NDKNutzapState) => {
+            if (!state.nutzap) return false;
+            return nutzapRecipientPubkey(state.nutzap) === pubkey;
+        };
         const candidateNutzaps = Array.from(this.nutzapStates.values())
             .filter(inMssingPrivKeyState)
             .filter(ensureIsCashuPubkey);
@@ -234,36 +235,33 @@ export class NDKNutzapMonitor
      * Loads kind:375 backup events from this user to find all backup keys this user might have used.
      */
     public async getBackupKeys() {
-        // load backup events from relayset if we have one
-        const backupEvents = await this.ndk.fetchEvents(
-            [{ kinds: [NDKKind.CashuWalletBackup], authors: [this.user.pubkey] }],
-            undefined,
-            this.relaySet
-        );
-
-        const keys = Array.from(this.privkeys.values());
-        const keysNotFound = new Set(keys.map((signer) => signer.privateKey!));
+        // Best-effort: fetching from relays can hang if no relay answers with EOSE.
+        let backupEvents: Set<NDKEvent>;
+        try {
+            backupEvents = await fetchEventsWithTimeout(
+                this.ndk,
+                [{ kinds: [NDKKind.CashuWalletBackup], authors: [this.user.pubkey] }],
+                undefined,
+                this.relaySet,
+                3_000
+            );
+        } catch (e) {
+            console.error(`❌ Failed to load cashu wallet backups`, e);
+            backupEvents = new Set();
+        }
 
         // add the keys to the privkeys map
         for (const event of backupEvents) {
             const backup = await NDKCashuWalletBackup.from(event);
             if (!backup) continue;
             for (const privkey of backup.privkeys) {
-                if (keysNotFound.has(privkey)) keysNotFound.delete(privkey);
                 try {
                     const signer = new NDKPrivateKeySigner(privkey);
-                    this.addPrivkey(signer);
+                    await this.addPrivkey(signer);
                 } catch (e) {
                     console.error(`failed to add privkey`, privkey, e);
                 }
             }
-        }
-
-        // Store all the keys that were not found backed up
-        if (keysNotFound.size > 0) {
-            const backup = new NDKCashuWalletBackup(this.ndk);
-            backup.privkeys = Array.from(keysNotFound);
-            await backup.save(this.relaySet);
         }
     }
 
@@ -344,7 +342,7 @@ export class NDKNutzapMonitor
     private async checkAndRedeemGroup(
         group: GroupedNutzaps,
         oldestUnspentNutzapTime?: number | undefined
-    ) {
+    ): Promise<number | undefined> {
         const bip39seed = this._wallet instanceof NDKCashuWallet ? this._wallet.bip39seed : undefined;
         const cashuWallet = await this.getCashuWallet(group.mint, bip39seed);
 
@@ -373,6 +371,8 @@ export class NDKNutzapMonitor
                 spendStates.unspentProofs
             );
         }
+
+        return oldestUnspentNutzapTime;
     }
 
     /**
@@ -462,23 +462,6 @@ export class NDKNutzapMonitor
         if (!this.nutzapStates.has(nutzap.id))
             this.updateNutzapState(nutzap.id, { status: NdkNutzapStatus.INITIAL, nutzap });
 
-        // First check if we have the private key to redeem this nutzap
-        const rawP2pk = nutzap.rawP2pk;
-        if (rawP2pk) {
-            const cashuPubkey = proofP2pk(nutzap.proofs[0]);
-            if (cashuPubkey) {
-                const nostrPubkey = cashuPubkeyToNostrPubkey(cashuPubkey);
-                if (nostrPubkey && !this.privkeys.has(nostrPubkey)) {
-                    // No private key available for this p2pk
-                    this.updateNutzapState(nutzap.id, {
-                        status: NdkNutzapStatus.MISSING_PRIVKEY,
-                        errorMessage: "No privkey found for p2pk",
-                    });
-                    return this.nutzapStates.get(nutzap.id)!;
-                }
-            }
-        }
-
         await this.redeemNutzaps(nutzap.mint, [nutzap], nutzap.proofs);
         return this.nutzapStates.get(nutzap.id)!;
     }
@@ -507,43 +490,6 @@ export class NDKNutzapMonitor
         const cashuWallet = await this.getCashuWallet(mint, bip39seed);
         const validNutzaps: NDKNutzap[] = [];
 
-        // First check if we have the required private key
-        if (proofs.length > 0) {
-            const cashuPubkey = proofP2pk(proofs[0]);
-            if (!cashuPubkey) {
-                for (const nutzap of nutzaps) {
-                    this.updateNutzapState(nutzap.id, {
-                        status: NdkNutzapStatus.INVALID_NUTZAP,
-                        errorMessage: "Invalid nutzap: proof is not p2pk",
-                    });
-                }
-                return;
-            }
-
-            const nostrPubkey = cashuPubkeyToNostrPubkey(cashuPubkey);
-            if (!nostrPubkey) {
-                for (const nutzap of nutzaps) {
-                    this.updateNutzapState(nutzap.id, {
-                        status: NdkNutzapStatus.INVALID_NUTZAP,
-                        errorMessage:
-                            "Invalid nutzap: locked to an invalid public key (not a nostr key)",
-                    });
-                }
-                return;
-            }
-
-            const privkey = this.privkeys.get(nostrPubkey);
-            if (!privkey) {
-                for (const nutzap of nutzaps) {
-                    this.updateNutzapState(nutzap.id, {
-                        status: NdkNutzapStatus.MISSING_PRIVKEY,
-                        errorMessage: "No privkey found for p2pk",
-                    });
-                }
-                return;
-            }
-        }
-
         // perform validation on each nutzap
         for (const nutzap of nutzaps) {
             if (!nutzap.isValid) {
@@ -564,7 +510,7 @@ export class NDKNutzapMonitor
                 continue;
             }
 
-            if (rawP2pk.length !== 66) {
+            if (rawP2pk.length !== 66 && rawP2pk.length !== 64) {
                 this.updateNutzapState(nutzap.id, {
                     status: NdkNutzapStatus.INVALID_NUTZAP,
                     errorMessage:
@@ -580,11 +526,27 @@ export class NDKNutzapMonitor
 
         if (validNutzaps.length === 0) return;
 
-        // Get the necessary private key
-        const cashuPubkey = proofP2pk(proofs[0]);
-        if (!cashuPubkey) return;
-        const nostrPubkey = cashuPubkeyToNostrPubkey(cashuPubkey);
-        if (!nostrPubkey) return;
+        const cashuPubkey = proofs.length > 0 ? extractP2pkFromProof(proofs[0]) : undefined;
+        if (!cashuPubkey) {
+            for (const nutzap of validNutzaps) {
+                this.updateNutzapState(nutzap.id, {
+                    status: NdkNutzapStatus.INVALID_NUTZAP,
+                    errorMessage: "Invalid nutzap: proof is not p2pk",
+                });
+            }
+            return;
+        }
+
+        const nostrPubkey = normalizeP2pkToNostrPubkey(cashuPubkey);
+        if (!nostrPubkey) {
+            for (const nutzap of validNutzaps) {
+                this.updateNutzapState(nutzap.id, {
+                    status: NdkNutzapStatus.INVALID_NUTZAP,
+                    errorMessage: "Invalid nutzap: locked to an invalid public key (not a nostr key)",
+                });
+            }
+            return;
+        }
 
         const privkey = this.privkeys.get(nostrPubkey);
         if (!privkey) {
@@ -645,8 +607,8 @@ export class NDKNutzapMonitor
 
         // if it's in missing privkey but we have the key now, try again
         if (state.status === NdkNutzapStatus.MISSING_PRIVKEY) {
-            const p2pk = state.nutzap?.p2pk;
-            if (p2pk && this.privkeys.has(p2pk)) return true;
+            const requiredPubkey = state.nutzap ? nutzapRecipientPubkey(state.nutzap) : undefined;
+            if (requiredPubkey && this.privkeys.has(requiredPubkey)) return true;
             return false;
         }
 
@@ -698,17 +660,107 @@ export class NDKNutzapMonitor
         nutzaps: NDKNutzap[],
         oldestUnspentNutzapTime?: number
     ): Promise<number | undefined> {
-
+        let oldest = oldestUnspentNutzapTime;
         // Group nutzaps by mint
         const groupedNutzaps = groupNutzaps(nutzaps, this);
 
         // Process each group
         for (const group of groupedNutzaps) {
-            await this.checkAndRedeemGroup(group, oldestUnspentNutzapTime);
+            oldest = await this.checkAndRedeemGroup(group, oldest);
         }
 
-        return oldestUnspentNutzapTime;
+        return oldest;
     }
+}
+
+function nutzapRecipientPubkey(nutzap: NDKNutzap): string | undefined {
+    const cashuPubkey = nutzap.proofs?.length ? extractP2pkFromProof(nutzap.proofs[0]) : undefined;
+    if (!cashuPubkey) return undefined;
+    return normalizeP2pkToNostrPubkey(cashuPubkey);
+}
+
+function normalizeP2pkToNostrPubkey(p2pk: string): string | undefined {
+    if (p2pk.startsWith("02") && p2pk.length === 66) return p2pk.slice(2);
+    if (/^[0-9a-f]{64}$/i.test(p2pk)) return p2pk;
+    return undefined;
+}
+
+function extractP2pkFromProof(proof: any): string | undefined {
+    try {
+        let payload: any = proof?.secret;
+        if (!payload) return undefined;
+        if (typeof payload === "string") payload = JSON.parse(payload);
+        if (typeof payload === "string") payload = JSON.parse(payload);
+        const isP2pkLocked = Array.isArray(payload) && payload[0] === "P2PK" && payload[1]?.data;
+        if (isP2pkLocked) return payload[1].data;
+    } catch {}
+    return undefined;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutValue: T): Promise<T> {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<T>((resolve) => {
+                timeout = setTimeout(() => resolve(timeoutValue), timeoutMs);
+            }),
+        ]);
+    } finally {
+        if (timeout) clearTimeout(timeout);
+    }
+}
+
+async function fetchEventsWithTimeout(
+    ndk: NDK,
+    filters: NDKFilter[],
+    opts: NDKSubscriptionOptions | undefined,
+    relaySet: NDKRelaySet | undefined,
+    timeoutMs: number
+): Promise<Set<NDKEvent>> {
+    const events = new Map<string, NDKEvent>();
+
+    // Mirror `NDK.fetchEvents` but enforce a timeout and stop the subscription to avoid hanging.
+    const sub = (ndk as any).subscribe(
+        filters,
+        { ...(opts || {}), closeOnEose: true, relaySet },
+        false
+    );
+
+    const onEvent = (event: NDKEvent) => {
+        let dedupKey: string | undefined;
+        try {
+            dedupKey =
+                typeof (event as any).deduplicationKey === "function"
+                    ? (event as any).deduplicationKey()
+                    : event.id;
+        } catch {
+            dedupKey = event.id;
+        }
+        events.set(dedupKey ?? `${events.size}`, event);
+    };
+
+    return await new Promise<Set<NDKEvent>>((resolve) => {
+        const finish = () => {
+            try {
+                sub.off?.("event", onEvent);
+            } catch {}
+            try {
+                sub.stop?.();
+            } catch {}
+            resolve(new Set(events.values()));
+        };
+
+        const timeout = setTimeout(finish, timeoutMs);
+
+        sub.on("event", onEvent);
+        sub.on("eose", () => {
+            clearTimeout(timeout);
+            finish();
+        });
+
+        sub.start();
+    });
 }
 
 /**

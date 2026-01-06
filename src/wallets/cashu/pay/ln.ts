@@ -10,6 +10,30 @@ function delay(ms: number) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function formatErrorMessage(error: unknown): string {
+    if (error == null) return "Unknown error";
+    if (typeof error === "string") return error;
+
+    if (error instanceof Error) {
+        const anyError = error as any;
+        const status = typeof anyError.status === "number" ? anyError.status : undefined;
+        const message = error.message || error.name;
+        if (status !== undefined) {
+            const statusPrefix = `HTTP ${status}`;
+            if (message.includes(statusPrefix)) return message;
+            return `${statusPrefix}${message ? ` ${message}` : ""}`.trim();
+        }
+
+        return message;
+    }
+
+    try {
+        return JSON.stringify(error, Object.getOwnPropertyNames(error as object), 2);
+    } catch {
+        return String(error);
+    }
+}
+
 /**
  * Pay a Lightning Network invoice with a Cashu wallet.
  *
@@ -54,8 +78,9 @@ export async function payLn(
                 return result;
             }
         } catch (error: any) {
-            console.log("Failed to execute payment for mint %s: %s", mint, error);
-            wallet.warn(`Failed to execute payment with min ${mint}: ${error}`);
+            const formatted = formatErrorMessage(error);
+            console.log("Failed to execute payment for mint %s: %s", mint, formatted);
+            wallet.warn(`Failed to execute payment with mint ${mint}: ${formatted}`);
         }
     }
 
@@ -95,7 +120,10 @@ async function executePayment(
 
         const availableMintProofs = wallet.state.getProofs({ mint, onlyAvailable: true });
         const availableAmount = availableMintProofs.reduce((acc, proof) => acc + proof.amount, 0);
-        if (availableAmount < amountToSend) return null;
+        if (availableAmount < amountToSend) {
+            wallet.warn(`Insufficient balance at mint ${mint} (need ${amountToSend} sats incl. fee reserve)`);
+            return null;
+        }
 
         const availableProofCs = new Set(availableMintProofs.map((proof) => proof.C));
         const counter = wallet.bip39seed ? currentCounterEntry.counter ?? 0 : undefined;
@@ -146,7 +174,19 @@ async function executePayment(
 
         const updateRes = await wallet.state.update(proofsChange);
 
-        if (quote.state !== MeltQuoteState.PAID) return null;
+        if (quote.state !== MeltQuoteState.PAID) {
+            const detail =
+                typeof (quote as any).detail === "string"
+                    ? (quote as any).detail
+                    : typeof (quote as any).error === "string"
+                      ? (quote as any).error
+                      : undefined;
+
+            wallet.warn(
+                `LN payment not paid (${quote.state}) via mint ${mint}${detail ? `: ${detail}` : ""}`
+            );
+            return null;
+        }
 
         return {
             result: {

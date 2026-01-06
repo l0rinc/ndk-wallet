@@ -30,8 +30,7 @@ export async function payLn(
         }
     }
 
-    // we add three sats to the calculation as a guess for the fee
-    const eligibleMints = wallet.getMintsWithBalance(invoiceAmount + 3);
+    const eligibleMints = wallet.getMintsWithBalance(invoiceAmount);
 
     if (!eligibleMints.length) {
         return null;

@@ -1,10 +1,14 @@
 import { MeltQuoteState } from "@cashu/cashu-ts";
 import { NDKCashuWallet } from "../wallet/index.js";
 import { getBolt11Amount } from "../../../utils/ln.js";
-import { WalletOperation, withProofReserve } from "../wallet/effect.js";
+import { WalletOperation } from "../wallet/effect.js";
 import { calculateFee } from "../wallet/fee.js";
 import { NDKPaymentConfirmationLN } from "@nostr-dev-kit/ndk";
 import { consolidateMintTokens } from "../validate.js";
+
+function delay(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * Pay a Lightning Network invoice with a Cashu wallet.
@@ -83,39 +87,76 @@ async function executePayment(
     wallet: NDKCashuWallet
 ): Promise<WalletOperation<NDKPaymentConfirmationLN> | null> {
     const cashuWallet = await wallet.getCashuWallet(mint, wallet.bip39seed);
+    const currentCounterEntry = await wallet.state.getCounterEntryFor(cashuWallet.mint);
 
     try {
         const meltQuote = await cashuWallet.createMeltQuote(pr);
         const amountToSend = meltQuote.amount + meltQuote.fee_reserve;
 
-        const result = await withProofReserve<NDKPaymentConfirmationLN>(
-            wallet,
-            cashuWallet,
-            mint,
-            amountToSend,
-            amountWithoutFees,
-            async (proofsToUse, allOurProofs) => {
-                const counterEntry = await wallet.state.getCounterEntryFor(cashuWallet.mint);
-                const counter = wallet.bip39seed ? counterEntry.counter ?? 0 : undefined;
-                const meltResult = await cashuWallet.meltProofs(meltQuote, proofsToUse, { counter });
+        const availableMintProofs = wallet.state.getProofs({ mint, onlyAvailable: true });
+        const availableAmount = availableMintProofs.reduce((acc, proof) => acc + proof.amount, 0);
+        if (availableAmount < amountToSend) return null;
 
-                if (meltResult.quote.state === MeltQuoteState.PAID) {
-                    if (wallet.bip39seed && meltResult.change.length) {
-                        await wallet.incrementDeterministicCounter(counterEntry.counterKey, meltResult.change.length);
-                    }
-                    return {
-                        result: {
-                            preimage: meltResult.quote.payment_preimage ?? "",
-                        },
-                        change: meltResult.change,
-                    };
-                }
+        const availableProofCs = new Set(availableMintProofs.map((proof) => proof.C));
+        const counter = wallet.bip39seed ? currentCounterEntry.counter ?? 0 : undefined;
 
-                return null;
+        const sendResult = await cashuWallet.send(amountToSend, availableMintProofs, {
+            includeFees: true,
+            proofsWeHave: availableMintProofs,
+            counter,
+        });
+
+        const swapOutputs = [...sendResult.send, ...sendResult.keep];
+        const swapNewOutputsCount = swapOutputs.filter((proof) => !availableProofCs.has(proof.C)).length;
+
+        const meltCounter =
+            wallet.bip39seed && counter !== undefined ? counter + swapNewOutputsCount : undefined;
+
+        const meltResult = await cashuWallet.meltProofs(meltQuote, sendResult.send, {
+            counter: meltCounter,
+        });
+
+        let quote = meltResult.quote;
+        if (quote.state === MeltQuoteState.PENDING) {
+            const quoteId = quote.quote;
+            const start = Date.now();
+            while (Date.now() - start < 60_000) {
+                await delay(1500);
+                quote = await cashuWallet.checkMeltQuote(quoteId);
+                if (quote.state !== MeltQuoteState.PENDING) break;
             }
-        );
+        }
 
-        return result;
+        const outputsCount = swapNewOutputsCount + meltResult.change.length;
+        if (wallet.bip39seed && outputsCount > 0) {
+            await wallet.incrementDeterministicCounter(currentCounterEntry.counterKey, outputsCount);
+        }
+
+        const finalProofs = [...sendResult.keep, ...meltResult.change];
+        const finalProofCs = new Set(finalProofs.map((proof) => proof.C));
+
+        const destroy = availableMintProofs.filter((proof) => !finalProofCs.has(proof.C));
+        const store = finalProofs.filter((proof) => !availableProofCs.has(proof.C));
+
+        const proofsChange = {
+            mint,
+            store,
+            destroy,
+        };
+
+        const updateRes = await wallet.state.update(proofsChange);
+
+        if (quote.state !== MeltQuoteState.PAID) return null;
+
+        return {
+            result: {
+                preimage: quote.payment_preimage ?? "",
+            },
+            proofsChange,
+            stateUpdate: updateRes,
+            mint,
+            fee: calculateFee(amountWithoutFees, destroy, store),
+        };
     } catch (e) {
         if (e instanceof Error) {
             console.log("Failed to pay with mint %s: %s", mint, e.message);

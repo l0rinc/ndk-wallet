@@ -1,4 +1,4 @@
-import type { Proof } from "@cashu/cashu-ts";
+import { MintQuoteState, type Proof } from "@cashu/cashu-ts";
 
 import type { NDKCashuWallet } from "./wallet/index.js";
 import { EventEmitter } from "tseep";
@@ -96,29 +96,25 @@ export class NDKCashuDeposit extends EventEmitter<{
     }
 
     private async runCheck() {
-        if (!this.finalized) await this.finalize();
+        if (this.finalized) return;
+        await this.finalize();
         if (!this.finalized) this.delayCheck();
     }
 
     private delayCheck() {
-        setTimeout(() => {
+        if (this.checkTimeout) clearTimeout(this.checkTimeout);
+        this.checkTimeout = setTimeout(() => {
             this.runCheck();
-            this.checkIntervalLength += 500;
         }, this.checkIntervalLength);
     }
 
     /**
      * Check if the deposit has been finalized.
-     * @param timeout A timeout in milliseconds to wait before giving up.
+     * @param pollTime - time in milliseconds between checks
      */
-    async check(timeout?: number) {
+    async check(pollTime?: number) {
+        if (pollTime && pollTime > 0) this.checkIntervalLength = pollTime;
         this.runCheck();
-
-        if (timeout) {
-            setTimeout(() => {
-                clearTimeout(this.checkTimeout);
-            }, timeout);
-        }
     }
 
     async finalize() {
@@ -129,6 +125,25 @@ export class NDKCashuDeposit extends EventEmitter<{
         try {
             d("Checking for minting status of %s", this.quoteId);
             const cashuWallet = await this.wallet.getCashuWallet(this.mint, this.wallet.bip39seed);
+
+            try {
+                const quoteState = await cashuWallet.checkMintQuote(this.quoteId);
+                if (quoteState.state === MintQuoteState.ISSUED) {
+                    d("Mint quote %s was already issued, destroying quote event", this.quoteId);
+                    this.destroyQuoteEvent();
+                    this.finalized = true;
+                    this.wallet.depositMonitor.removeDeposit(this.quoteId);
+                    return;
+                }
+
+                if (quoteState.state !== MintQuoteState.PAID) {
+                    d("Mint quote %s not paid yet (%s)", this.quoteId, quoteState.state);
+                    return;
+                }
+            } catch (e: any) {
+                d("Error checking mint quote %s: %s", this.quoteId, e?.message ?? e);
+            }
+
             const proofsWeHave = await this.wallet.state.getProofs({ mint: this.mint });
             const currentCounterEntry = await this.wallet.state.getCounterEntryFor(cashuWallet.mint);
             const counter = this.wallet.bip39seed ? currentCounterEntry.counter ?? 0 : undefined;

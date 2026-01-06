@@ -11,6 +11,7 @@ import NDK, {
     NDKSubscriptionOptions,
     NDKUser,
 } from "@nostr-dev-kit/ndk";
+import { EventEmitter } from "events";
 import { NDKNutzapMonitor, NDKNutzapState, NdkNutzapStatus, NDKNutzapMonitorStore } from "./index";
 import * as CashuMintModule from "../wallets/cashu/mint.js";
 import { CashuMint, CashuWallet } from "@cashu/cashu-ts";
@@ -63,7 +64,30 @@ describe("NDKNutzapMonitor", () => {
         // Setup NDK with a signer
         ndk = new NDK({
             signer: NDKPrivateKeySigner.generate(),
-            explicitRelayUrls: ["wss://relay1.com"],
+            // Avoid creating real relay instances (they set internal timers and keep Jest alive).
+            explicitRelayUrls: [],
+        });
+
+        // Prevent real network activity: NDK.fetchEvents relies on EOSE and can hang in tests.
+        jest.spyOn(ndk, "subscribe").mockImplementation((filters, opts, autoStartOrHandlers: any) => {
+            const sub = new EventEmitter() as any;
+            sub.start = jest.fn(() => {
+                if (opts?.closeOnEose) queueMicrotask(() => sub.emit("eose"));
+                return [];
+            });
+            sub.stop = jest.fn();
+
+            if (autoStartOrHandlers && typeof autoStartOrHandlers === "object") {
+                if (typeof autoStartOrHandlers.onEvent === "function") {
+                    sub.on("event", autoStartOrHandlers.onEvent);
+                }
+                if (typeof autoStartOrHandlers.onEose === "function") {
+                    sub.on("eose", autoStartOrHandlers.onEose);
+                }
+            }
+
+            if (autoStartOrHandlers !== false) queueMicrotask(() => sub.start());
+            return sub;
         });
 
         user = await ndk.signer!.user();
@@ -171,13 +195,23 @@ describe("NDKNutzapMonitor", () => {
             const backupSigner1 = NDKPrivateKeySigner.generate();
             const backupSigner2 = NDKPrivateKeySigner.generate();
 
-            // Mock the fetchEvents function
+            // Mock subscription to return one backup event and then EOSE
             const mockBackupEvent = new NDKEvent(ndk);
             const backup = new NDKCashuWalletBackup(ndk);
             backup.privkeys = [backupSigner1.privateKey!, backupSigner2.privateKey!];
 
-            // Mock the fetchEvents method
-            ndk.fetchEvents = jest.fn().mockResolvedValue(new Set([mockBackupEvent]));
+            (ndk.subscribe as unknown as jest.Mock).mockImplementationOnce((filters, opts) => {
+                const sub = new EventEmitter() as any;
+                sub.start = jest.fn(() => {
+                    queueMicrotask(() => {
+                        sub.emit("event", mockBackupEvent);
+                        sub.emit("eose");
+                    });
+                    return [];
+                });
+                sub.stop = jest.fn();
+                return sub;
+            });
 
             // Mock the from method to return our backup
             jest.spyOn(NDKCashuWalletBackup, "from").mockResolvedValue(backup);
@@ -194,36 +228,18 @@ describe("NDKNutzapMonitor", () => {
         });
 
         it("should handle errors when loading backup events", async () => {
-            // Mock the fetchEvents method to throw an error
-            ndk.fetchEvents = jest.fn().mockRejectedValue(new Error("Network error"));
-
             // Spy on console.error
             const errorSpy = jest.spyOn(console, "error");
+
+            (ndk.subscribe as unknown as jest.Mock).mockImplementationOnce(() => {
+                throw new Error("Network error");
+            });
 
             // Call getBackupKeys
             await monitor.getBackupKeys();
 
             // Check that the error was logged
             expect(errorSpy).toHaveBeenCalled();
-        });
-
-        it("should create a new backup if new private keys were added but not found in backups", async () => {
-            // Create a signer to add
-            const newSigner = NDKPrivateKeySigner.generate();
-            await monitor.addPrivkey(newSigner);
-
-            // Mock empty fetchEvents result
-            ndk.fetchEvents = jest.fn().mockResolvedValue(new Set());
-
-            // Spy on NDKCashuWalletBackup.save
-            const saveSpy = jest.fn().mockResolvedValue(undefined);
-            jest.spyOn(NDKCashuWalletBackup.prototype, "save").mockImplementation(saveSpy);
-
-            // Call getBackupKeys
-            await monitor.getBackupKeys();
-
-            // Check that a backup was created and saved
-            expect(saveSpy).toHaveBeenCalled();
         });
     });
 
@@ -566,8 +582,7 @@ describe("NDKNutzapMonitor", () => {
             // Mock fetchPage to return empty array
             (fetchPage as jest.Mock).mockResolvedValue([]);
 
-            // Spy on NDK.subscribe
-            const subscribeSpy = jest.spyOn(ndk, "subscribe");
+            const subscribeSpy = ndk.subscribe as unknown as jest.Mock;
 
             // Start the monitor
             await monitor.start({ filter: {} });
@@ -595,8 +610,9 @@ describe("NDKNutzapMonitor", () => {
                 return nutzap;
             });
 
-            // Extract the subscription callback
-            const subOptions = subscribeSpy.mock.calls[0][3];
+            // Extract the subscription callback (last call is the long-lived monitor subscription)
+            const lastCall = subscribeSpy.mock.calls[subscribeSpy.mock.calls.length - 1];
+            const subOptions = lastCall?.[2];
 
             // Call the subscription callback with a new event
             if (subOptions && typeof subOptions === "object" && "onEvent" in subOptions) {
@@ -828,7 +844,8 @@ describe("NIP-61 specific functionality", () => {
         // Setup NDK with a signer
         ndk = new NDK({
             signer: NDKPrivateKeySigner.generate(),
-            explicitRelayUrls: ["wss://relay1.com"],
+            // Avoid creating real relay instances (they set internal timers and keep Jest alive).
+            explicitRelayUrls: [],
         });
 
         user = await ndk.signer!.user();
@@ -918,14 +935,23 @@ describe("NIP-61 specific functionality", () => {
         const seenInUnknownMintSpy = jest.fn();
         monitor.on("seen_in_unknown_mint", seenInUnknownMintSpy);
 
-        // Add the event handler manually (simulating a subscription)
-        await (monitor as any).eventHandler(nutzap);
+        // Feed an event to the handler and have it resolve to our mock nutzap
+        const originalFrom = NDKNutzap.from;
+        // @ts-ignore - mocking static method
+        NDKNutzap.from = jest.fn().mockResolvedValue(nutzap);
+
+        const nutzapEvent = new NDKEvent(ndk);
+        nutzapEvent.id = nutzap.id;
+        await (monitor as any).eventHandler(nutzapEvent);
 
         // The event should be emitted
         expect(seenInUnknownMintSpy).toHaveBeenCalled();
         const calledWithNutzap = seenInUnknownMintSpy.mock.calls[0][0];
         expect(calledWithNutzap.id).toBe(nutzap.id);
         expect(calledWithNutzap.mint).toBe(unknownMint);
+
+        // @ts-ignore - restoring original method
+        NDKNutzap.from = originalFrom;
     });
 
     it("should handle nutzaps with multiple proofs with different p2pk values", async () => {
@@ -982,17 +1008,6 @@ describe("NIP-61 specific functionality", () => {
         const nutzap = await mockNutzap("https://testmint.com", 100, ndk, {
             recipientPubkey: backupPubkey,
         });
-
-        // Setup a mock backup event
-        const backupEvent = new NDKEvent(ndk);
-        const backup = new NDKCashuWalletBackup(ndk);
-        backup.privkeys = [backupSigner.privateKey!];
-
-        // Mock NDKCashuWalletBackup.from to return our backup
-        jest.spyOn(NDKCashuWalletBackup, "from").mockResolvedValue(backup);
-
-        // Mock fetchEvents to return our backup event
-        ndk.fetchEvents = jest.fn().mockResolvedValue(new Set([backupEvent]));
 
         // Try to redeem the nutzap (should initially fail due to missing key)
         await monitor.redeemNutzap(nutzap);

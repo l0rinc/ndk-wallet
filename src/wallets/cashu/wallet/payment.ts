@@ -52,7 +52,7 @@ export class PaymentHandler {
             amount: payment.amount,
             unit: payment.unit,
         }); // msat to sat
-        if (!res?.result?.preimage) return;
+        if (!res?.result) return;
 
         if (createTxEvent) {
             createOutTxEvent(this.wallet.ndk, payment, res, this.wallet.relaySet);
